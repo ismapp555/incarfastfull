@@ -1,27 +1,22 @@
 import 'dart:async';
 import 'dart:developer';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/material.dart';
 import 'package:geocoding/geocoding.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:incar_passenger/app/home/domain/vehicle_type.dart';
+import 'package:incar_passenger/app/home/services/realtime_database_service.dart';
+import 'package:incar_passenger/theme/map_style.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:incar_passenger/login_screen.dart';
 
-// Modèle de données pour les types de véhicules
-class VehicleType {
-  final String name;
-  final IconData icon;
-  final double estimatedPrice;
+import 'widgets/address_bubble.dart';
+import 'widgets/confirm_address_button.dart';
+import 'widgets/vehicle_selection_widget.dart';
 
-  const VehicleType({
-    required this.name,
-    required this.icon,
-    required this.estimatedPrice,
-  });
-}
-
-// Le Widget principal de l'écran de réservation
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -30,29 +25,39 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  // Contrôleurs et État de la Carte
+  // Map State
   GoogleMapController? _mapController;
   bool _locationPermissionGranted = false;
-  LatLng? _pickupLocation;
-  String _pickupAddress = "Déplacer la carte...";
+  final LatLng _initialCameraPosition = const LatLng(48.8566, 2.3522);
+  final Set<Marker> _markers = {};
 
-  // Position initiale de la caméra (par exemple, Paris)
-  static const CameraPosition _initialCameraPosition = CameraPosition(
-    target: LatLng(48.8566, 2.3522),
-    zoom: 14.0,
-  );
+  // Address & Geocoding State
+  String _currentAddress = 'Déplacez la carte pour choisir...';
+  bool _isGeocoding = false;
+  LatLng? _selectedLocation;
 
-  // État de la Sélection du Véhicule
+  // UI State
+  bool _isAddressBubbleVisible = false;
+  bool _isVehiclePanelVisible = false;
+  final double _panelHeight = 340.0;
+
+  // Vehicle Selection
   int? _selectedVehicleIndex;
+  final _vehicleSelectionKey = GlobalKey<VehicleSelectionWidgetState>();
   final List<VehicleType> _vehicleTypes = const [
-    VehicleType(name: 'Standard', icon: Icons.directions_car, estimatedPrice: 12.50),
-    VehicleType(name: 'Confort', icon: Icons.local_taxi, estimatedPrice: 18.75),
-    VehicleType(name: 'Van', icon: Icons.airport_shuttle, estimatedPrice: 25.00),
-    VehicleType(name: 'Moto', icon: Icons.two_wheeler, estimatedPrice: 8.20),
+    VehicleType(name: 'Berline', imagePath: 'assets/images/sedan.png', estimatedPrice: 12.50, capacity: 4, color: Colors.blue),
+    VehicleType(name: 'Car Luxe', imagePath: 'assets/images/luxury.png', estimatedPrice: 18.75, capacity: 4, color: Color(0xFF424242)),
+    VehicleType(name: 'SUV', imagePath: 'assets/images/suv.png', estimatedPrice: 25.00, capacity: 6, color: Colors.grey),
+    VehicleType(name: 'Van', imagePath: 'assets/images/van.png', estimatedPrice: 30.00, capacity: 8, color: Colors.red),
   ];
 
-  // État du Flux de Réservation
-  bool _isPickupConfirmed = false;
+  // Ride State
+  bool _isRideInProgress = false;
+  String? _rideId;
+  String? _rideStatus;
+  StreamSubscription<DocumentSnapshot>? _rideSubscription;
+  final RealtimeDatabaseService _rtdbService = RealtimeDatabaseService();
+  StreamSubscription<DatabaseEvent>? _driverLocationSubscription;
 
   @override
   void initState() {
@@ -63,287 +68,350 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _mapController?.dispose();
+    _rideSubscription?.cancel();
+    _driverLocationSubscription?.cancel();
     super.dispose();
   }
 
-  // 1. Gestion des Permissions
   Future<void> _requestLocationPermission() async {
     final status = await Permission.location.request();
-    setState(() {
-      _locationPermissionGranted = status.isGranted;
-    });
-
-    if (status.isPermanentlyDenied) {
-      openAppSettings();
-    }
+    setState(() => _locationPermissionGranted = status.isGranted);
+    if (status.isPermanentlyDenied) openAppSettings();
   }
 
-  // 2. Callbacks de la Carte
+  // === MAP & GEOLOCATION ===
+
   void _onMapCreated(GoogleMapController controller) {
     _mapController = controller;
+    _mapController!.setMapStyle(mapStyle);
+  }
+
+  void _onCameraMoveStarted() {
+    if (_isAddressBubbleVisible) {
+      setState(() {
+        _isAddressBubbleVisible = false;
+        _isVehiclePanelVisible = false;
+        _selectedVehicleIndex = null;
+        _vehicleSelectionKey.currentState?.resetSelection();
+      });
+    }
   }
 
   void _onCameraIdle() async {
-    if (_mapController == null) return;
+    if (_mapController == null || _isRideInProgress) return;
+    setState(() => _isGeocoding = true);
 
-    if (!_isPickupConfirmed) {
-      final bounds = await _mapController!.getVisibleRegion();
-      final center = LatLng(
-        (bounds.northeast.latitude + bounds.southwest.latitude) / 2,
-        (bounds.northeast.longitude + bounds.southwest.longitude) / 2,
-      );
-      setState(() {
-        _pickupLocation = center;
-      });
-      _getAddressFromLatLng(center);
-      log('Point de départ sélectionné : $_pickupLocation');
-    }
-  }
+    final bounds = await _mapController!.getVisibleRegion();
+    final center = LatLng(
+      (bounds.northeast.latitude + bounds.southwest.latitude) / 2,
+      (bounds.northeast.longitude + bounds.southwest.longitude) / 2,
+    );
 
-  // Fonction pour obtenir l'adresse à partir des coordonnées
-  Future<void> _getAddressFromLatLng(LatLng latLng) async {
-    try {
-      final List<Placemark> placemarks = await placemarkFromCoordinates(
-        latLng.latitude,
-        latLng.longitude,
-      );
+    _selectedLocation = center;
+    await _updateAddressFromLatLng(center);
 
-      if (placemarks.isNotEmpty) {
-        final placemark = placemarks.first;
-        final addressParts = [
-          placemark.street,
-          placemark.locality,
-          placemark.postalCode,
-        ];
-        addressParts.removeWhere((part) => part == null || part.isEmpty);
-        setState(() {
-          _pickupAddress = addressParts.join(', ');
-        });
-      } else {
-        setState(() {
-          _pickupAddress = "Adresse non trouvée";
-        });
-      }
-    } catch (e) {
-      log("Erreur de géocodage inversé: $e");
-      setState(() {
-        _pickupAddress = "Impossible de récupérer l'adresse";
-      });
-    }
-  }
-
-  // 3. Logique de Réservation
-  void _onVehicleSelected(int index) {
     setState(() {
-      _selectedVehicleIndex = index;
+      _isGeocoding = false;
+      _isAddressBubbleVisible = true;
     });
   }
 
-  void _confirmPickup() {
-    if (_selectedVehicleIndex != null && _pickupLocation != null) {
-      setState(() {
-        _isPickupConfirmed = true;
-      });
-      final selectedVehicle = _vehicleTypes[_selectedVehicleIndex!];
-      log('Confirmation : Départ de $_pickupAddress avec ${selectedVehicle.name}');
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Point de départ confirmé pour ${selectedVehicle.name}.'),
-          backgroundColor: Colors.green,
-        ),
-      );
+  Future<void> _updateAddressFromLatLng(LatLng latLng) async {
+    try {
+      final List<Placemark> placemarks = await placemarkFromCoordinates(latLng.latitude, latLng.longitude);
+      if (placemarks.isNotEmpty) {
+        final p = placemarks.first;
+        setState(() => _currentAddress = "${p.street}, ${p.locality}");
+      } else {
+        setState(() => _currentAddress = "Adresse non trouvée");
+      }
+    } catch (e) {
+      log("Reverse geocoding error: $e");
+      setState(() => _currentAddress = "Impossible de récupérer l'adresse");
     }
   }
 
-  void _continueToNextStep() {
-    log('Passage à l\'étape suivante : choix de la destination.');
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Implémentez ici la navigation vers le choix de la destination.'),
-        ),
-      );
+  // === UI ACTIONS ===
+
+  void _onAddressConfirmed() {
+    setState(() => _isVehiclePanelVisible = true);
+  }
+
+  void _onVehicleSelected(int index) {
+    setState(() => _selectedVehicleIndex = index);
+  }
+
+  void _confirmRide() async {
+    if (_selectedLocation == null || _selectedVehicleIndex == null) return;
+    final vehicle = _vehicleTypes[_selectedVehicleIndex!];
+    final user = FirebaseAuth.instance.currentUser;
+
+    if (user == null) {
+      // Handle user not logged in
+      return;
+    }
+
+    setState(() {
+      _isRideInProgress = true;
+      _isVehiclePanelVisible = false;
+      _isAddressBubbleVisible = false;
+      _rideStatus = 'pending';
+    });
+
+    final rideRequest = {
+      'passengerId': user.uid,
+      'pickupAddress': _currentAddress,
+      'pickupLocation': GeoPoint(_selectedLocation!.latitude, _selectedLocation!.longitude),
+      'vehicleType': vehicle.name,
+      'estimatedPrice': vehicle.estimatedPrice,
+      'status': 'pending',
+      'createdAt': FieldValue.serverTimestamp(),
+    };
+
+    try {
+      final docRef = await FirebaseFirestore.instance.collection('rideRequests').add(rideRequest);
+      _rideId = docRef.id;
+      _listenToRideRequest(_rideId!);
+    } catch (e) {
+      log("Error creating ride request: $e");
+      _resetRideState();
+    }
+  }
+
+  void _cancelRide() async {
+    if (_rideId != null) {
+      await FirebaseFirestore.instance
+          .collection('rideRequests')
+          .doc(_rideId!)
+          .update({'status': 'cancelled'});
+    }
+    _resetRideState();
+  }
+
+  // === RIDE STATE MANAGEMENT ===
+
+  void _listenToRideRequest(String rideId) {
+    _rideSubscription = FirebaseFirestore.instance
+        .collection('rideRequests')
+        .doc(rideId)
+        .snapshots()
+        .listen((snapshot) {
+      if (!snapshot.exists) {
+        _resetRideState();
+        return;
+      }
+
+      final data = snapshot.data()!;
+      final status = data['status'] as String?;
+
+      setState(() => _rideStatus = status);
+
+      switch (status) {
+        case 'accepted':
+          final driverId = data['driverId'] as String?;
+          if (driverId != null) _startListeningToDriverLocation(driverId);
+          break;
+        case 'completed':
+        case 'cancelled':
+          _resetRideState();
+          break;
+      }
+    });
+  }
+
+  void _startListeningToDriverLocation(String driverId) {
+    _driverLocationSubscription?.cancel();
+    _driverLocationSubscription = _rtdbService.getDriverLocationStream(driverId).listen((event) {
+      final data = event.snapshot.value as Map<dynamic, dynamic>?;
+      if (data != null) {
+        final lat = data['latitude'] as double?;
+        final lng = data['longitude'] as double?;
+        if (lat != null && lng != null) {
+          final driverLatLng = LatLng(lat, lng);
+          _updateDriverMarker(driverLatLng);
+        }
+      }
+    });
+  }
+
+  void _updateDriverMarker(LatLng position) {
+    final driverMarker = Marker(
+      markerId: const MarkerId('driver'),
+      position: position,
+      icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
+      infoWindow: const InfoWindow(title: 'Chauffeur'),
+    );
+    setState(() => _markers.add(driverMarker));
+    // Optionally animate camera
+    // _mapController?.animateCamera(CameraUpdate.newLatLng(position));
+  }
+
+  void _resetRideState() {
+    _driverLocationSubscription?.cancel();
+    _rideSubscription?.cancel();
+    setState(() {
+      _isRideInProgress = false;
+      _rideId = null;
+      _rideStatus = null;
+      _selectedVehicleIndex = null;
+      _markers.clear();
+    });
+  }
+
+  String _getStatusMessage(String? status) {
+    switch (status) {
+      case 'pending':
+        return 'Recherche d\'un chauffeur...';
+      case 'accepted':
+        return 'Votre chauffeur est en route !';
+      case 'in_progress':
+        return 'Course en cours...';
+      case 'completed':
+        return 'Course terminée. Merci !';
+      case 'cancelled':
+        return 'Course annulée.';
+      default:
+        return '...';
     }
   }
 
   Future<void> _logout() async {
+    _resetRideState();
     await FirebaseAuth.instance.signOut();
-    if (mounted) {
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
-        (Route<dynamic> route) => false,
-      );
-    }
   }
 
-  // 4. Construction de l'UI
+  // === WIDGET BUILDERS ===
+
   @override
   Widget build(BuildContext context) {
+    final safeArea = MediaQuery.of(context).padding;
     return Scaffold(
+      backgroundColor: Colors.black,
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
-        title: Text(_isPickupConfirmed ? 'Confirmez votre course' : 'Où allez-vous ?'),
-        centerTitle: true,
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         actions: [
-          IconButton(
-            icon: const Icon(Icons.logout),
-            onPressed: _logout,
-            tooltip: 'Logout',
-          ),
+          IconButton(icon: const Icon(Icons.logout, color: Colors.white), onPressed: _logout, tooltip: 'Logout'),
         ],
       ),
       body: Stack(
         children: [
           _buildGoogleMap(),
-          if (!_isPickupConfirmed) _buildCenterPin(),
-          _buildBottomPanel(),
+          if (!_isRideInProgress) _buildCenterPin(),
+          if (!_isRideInProgress) _buildAddressBubble(safeArea),
+          if (!_isRideInProgress) _buildSlidingPanel(safeArea),
+          if (_isRideInProgress) _buildRideStatusIndicator(safeArea),
         ],
       ),
     );
   }
 
   Widget _buildGoogleMap() {
-    return GoogleMap(
-      initialCameraPosition: _initialCameraPosition,
-      onMapCreated: _onMapCreated,
-      onCameraIdle: _onCameraIdle,
-      myLocationEnabled: _locationPermissionGranted,
-      myLocationButtonEnabled: _locationPermissionGranted,
-      zoomControlsEnabled: false,
-      padding: EdgeInsets.only(bottom: MediaQuery.of(context).size.height * 0.35),
+    return AnimatedPadding(
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOut,
+      padding: EdgeInsets.only(bottom: _isRideInProgress ? 120 : (_isVehiclePanelVisible ? _panelHeight : 0)),
+      child: GoogleMap(
+        initialCameraPosition: CameraPosition(target: _initialCameraPosition, zoom: 15.0),
+        onMapCreated: _onMapCreated,
+        onCameraMoveStarted: _onCameraMoveStarted,
+        onCameraIdle: _onCameraIdle,
+        myLocationEnabled: _locationPermissionGranted,
+        myLocationButtonEnabled: true,
+        zoomControlsEnabled: false,
+        mapToolbarEnabled: false,
+        markers: _markers,
+      ),
     );
   }
 
   Widget _buildCenterPin() {
-    return IgnorePointer(
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: const [
-            Icon(Icons.location_pin, color: Colors.red, size: 50),
-            SizedBox(height: 50),
-          ],
-        ),
+    return Center(
+      child: AnimatedPadding(
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(bottom: _isVehiclePanelVisible ? _panelHeight : 0),
+        child: const IgnorePointer(child: Icon(Icons.location_pin, color: Color(0xFFB4F8C8), size: 50)),
       ),
     );
   }
 
-  Widget _buildBottomPanel() {
-    return Positioned(
-      bottom: 0,
+  Widget _buildAddressBubble(EdgeInsets safeArea) {
+    return AnimatedPositioned(
+      duration: const Duration(milliseconds: 300),
+      top: _isAddressBubbleVisible ? safeArea.top + kToolbarHeight - 10 : -100,
+      left: 16,
+      right: 16,
+      child: AddressBubble(
+        address: _currentAddress,
+        isLoading: _isGeocoding,
+        onTap: _onAddressConfirmed,
+      ),
+    );
+  }
+
+  Widget _buildSlidingPanel(EdgeInsets safeArea) {
+    return AnimatedPositioned(
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeInOutCubic,
+      bottom: _isVehiclePanelVisible ? 0 : -_panelHeight,
       left: 0,
       right: 0,
       child: Container(
-        padding: const EdgeInsets.all(16.0),
-        decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
-          borderRadius: const BorderRadius.only(
-            topLeft: Radius.circular(20),
-            topRight: Radius.circular(20),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Theme.of(context).shadowColor.withOpacity(0.15),
-              blurRadius: 10,
-              spreadRadius: 5,
-            ),
-          ],
+        height: _panelHeight,
+        padding: EdgeInsets.fromLTRB(24, 24, 24, safeArea.bottom + 10),
+        decoration: const BoxDecoration(
+          color: Colors.black,
+          borderRadius: BorderRadius.only(topLeft: Radius.circular(25), topRight: Radius.circular(25)),
+          boxShadow: [BoxShadow(color: Colors.black54, blurRadius: 20, spreadRadius: -10)],
         ),
         child: Column(
-          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            if (!_isPickupConfirmed) _buildVehicleSelectionList() else _buildConfirmationSummary(),
-            const SizedBox(height: 16),
-            if (!_isPickupConfirmed)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8.0),
-                child: Text(
-                  _pickupAddress,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
-                ),
-              ),
-            const SizedBox(height: 8),
-            _isPickupConfirmed
-                ? _buildActionButton('Choisir la destination', _continueToNextStep)
-                : _buildActionButton('Confirmer le Départ', _confirmPickup, isEnabled: _selectedVehicleIndex != null),
+            Text('Choisir un véhicule', style: GoogleFonts.poppins(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 24),
+            VehicleSelectionWidget(
+              key: _vehicleSelectionKey,
+              vehicleTypes: _vehicleTypes,
+              onVehicleSelected: _onVehicleSelected,
+            ),
+            const SizedBox(height: 24),
+            ConfirmAddressButton(onPressed: _confirmRide, isEnabled: _selectedVehicleIndex != null),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildVehicleSelectionList() {
-    return SizedBox(
-      height: 100,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        itemCount: _vehicleTypes.length,
-        itemBuilder: (context, index) {
-          final vehicle = _vehicleTypes[index];
-          final isSelected = _selectedVehicleIndex == index;
-          return GestureDetector(
-            onTap: () => _onVehicleSelected(index),
-            child: Container(
-              width: 100,
-              margin: const EdgeInsets.symmetric(horizontal: 8.0),
-              decoration: BoxDecoration(
-                color: isSelected ? Theme.of(context).primaryColor.withOpacity(0.1) : Theme.of(context).splashColor,
-                borderRadius: BorderRadius.circular(12),
-                border: isSelected ? Border.all(color: Theme.of(context).primaryColor, width: 2) : null,
+  Widget _buildRideStatusIndicator(EdgeInsets safeArea) {
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: Card(
+        margin: const EdgeInsets.all(16),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+        child: Padding(
+          padding: const EdgeInsets.all(16.0),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                _getStatusMessage(_rideStatus),
+                style: Theme.of(context).textTheme.headlineSmall,
+                textAlign: TextAlign.center,
               ),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(vehicle.icon, color: isSelected ? Theme.of(context).primaryColor : Theme.of(context).textTheme.bodyLarge?.color, size: 30),
-                  const SizedBox(height: 8),
-                  Text(vehicle.name, style: const TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 4),
-                  Text('€${vehicle.estimatedPrice.toStringAsFixed(2)}', style: TextStyle(color: Theme.of(context).textTheme.bodySmall?.color)),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _buildConfirmationSummary() {
-    if (_selectedVehicleIndex == null) return const SizedBox.shrink();
-    final vehicle = _vehicleTypes[_selectedVehicleIndex!];
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Theme.of(context).primaryColor.withOpacity(0.1),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        children: [
-          Icon(vehicle.icon, color: Theme.of(context).primaryColor, size: 40),
-          const SizedBox(width: 16),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(vehicle.name, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 4),
-                Text('Départ: $_pickupAddress', style: const TextStyle(color: Colors.black54)),
-              ],
-            ),
+              if (_rideStatus == 'pending' || _rideStatus == 'accepted' || _rideStatus == 'in_progress') ...[
+                const SizedBox(height: 16),
+                TextButton(
+                  onPressed: _cancelRide,
+                  child: const Text('Annuler la course', style: TextStyle(color: Colors.red)),
+                ),
+              ]
+            ],
           ),
-          Text('€${vehicle.estimatedPrice.toStringAsFixed(2)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildActionButton(String text, VoidCallback onPressed, {bool isEnabled = true}) {
-    return SizedBox(
-      width: double.infinity,
-      child: ElevatedButton(
-        onPressed: isEnabled ? onPressed : null,
-        child: Text(text),
+        ),
       ),
     );
   }

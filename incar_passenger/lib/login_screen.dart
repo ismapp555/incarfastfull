@@ -1,8 +1,8 @@
-import 'package:flutter/material.dart';
+
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:incar_passenger/app/home/presentation/home_page.dart';
-import 'package:incar_passenger/signup_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -12,43 +12,63 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
+  // Controllers for input fields
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
+  final _mobileController = TextEditingController(); // Controller for mobile number
+  final _formKey = GlobalKey<FormState>();
+
   bool _isLoading = false;
+  bool _isLogin = true; // Toggles between Login and Sign Up
+  String? _errorMessage;
 
-  Future<void> _login() async {
-    // Hide keyboard
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    _mobileController.dispose(); // Dispose mobile controller
+    super.dispose();
+  }
+
+  // Handles both sign-in and sign-up logic
+  Future<void> _authenticate() async {
+    if (!_formKey.currentState!.validate()) return;
+
     FocusScope.of(context).unfocus();
-
     setState(() {
       _isLoading = true;
+      _errorMessage = null;
     });
 
     try {
-      await FirebaseAuth.instance.signInWithEmailAndPassword(
-        email: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
-      );
-      if (mounted) {
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(builder: (context) => const HomePage()),
+      if (_isLogin) {
+        // Sign in existing user
+        await FirebaseAuth.instance.signInWithEmailAndPassword(
+          email: _emailController.text.trim(),
+          password: _passwordController.text.trim(),
         );
-      }
-    } on FirebaseAuthException catch (e) {
-      String message;
-      if (e.code == 'user-not-found' || e.code == 'wrong-password' || e.code == 'invalid-credential') {
-          message = 'Invalid email or password. Please try again.';
       } else {
-          message = e.message ?? 'An unknown error occurred.';
-      }
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(message),
-            backgroundColor: Colors.redAccent,
-          ),
+        // Create a new user
+        final userCredential = await FirebaseAuth.instance.createUserWithEmailAndPassword(
+          email: _emailController.text.trim(),
+          password: _passwordController.text.trim(),
         );
+
+        final user = userCredential.user;
+        if (user != null) {
+          // Store additional user info in Firestore
+          await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
+            'email': _emailController.text.trim(),
+            'mobile': _mobileController.text.trim(),
+            'createdAt': FieldValue.serverTimestamp(),
+          });
+        }
       }
+      // On success, AuthStreamWrapper handles navigation
+    } on FirebaseAuthException catch (e) {
+      setState(() {
+        _errorMessage = e.message;
+      });
     } finally {
       if (mounted) {
         setState(() {
@@ -58,69 +78,75 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  void _goToSignUp() {
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (context) => const SignUpScreen()),
-    );
+  void _toggleFormType() {
+    setState(() {
+      _isLogin = !_isLogin;
+      _errorMessage = null;
+      _formKey.currentState?.reset();
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [Colors.deepPurple.shade800, Colors.deepPurple.shade400],
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-          ),
-        ),
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24.0),
+      backgroundColor: Colors.black,
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 24.0),
+          child: Form(
+            key: _formKey,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                // Header
                 Text(
                   'inCar',
                   textAlign: TextAlign.center,
                   style: GoogleFonts.oswald(
                     fontSize: 60,
                     fontWeight: FontWeight.bold,
-                    color: Colors.white,
+                    color: const Color(0xFFB4F8C8),
                   ),
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  'Welcome Back',
+                  'Your ride, your choice',
                   textAlign: TextAlign.center,
                   style: GoogleFonts.poppins(
                     fontSize: 18,
                     color: Colors.white70,
                   ),
                 ),
-                const SizedBox(height: 50),
-                _buildTextField(
-                  controller: _emailController,
-                  labelText: 'Email',
-                  icon: Icons.email_outlined,
-                  keyboardType: TextInputType.emailAddress,
-                ),
+                const SizedBox(height: 70),
+
+                // Form Fields
+                _buildEmailField(),
+                const SizedBox(height: 20),
+                _buildPasswordField(),
+                if (!_isLogin) const SizedBox(height: 20),
+                if (!_isLogin) _buildMobileField(), // Mobile field for sign-up
+                const SizedBox(height: 20),
+
+                // Error Message
+                if (_errorMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Text(
+                      _errorMessage!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.redAccent, fontSize: 14),
+                    ),
+                  ),
                 const SizedBox(height: 20.0),
-                _buildTextField(
-                  controller: _passwordController,
-                  labelText: 'Password',
-                  icon: Icons.lock_outline,
-                  obscureText: true,
-                ),
-                const SizedBox(height: 40.0),
+
+                // Action Buttons
                 if (_isLoading)
-                  const Center(child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation<Color>(Colors.white)))
+                  const Center(child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation<Color>(Color(0xFFB4F8C8))))
                 else
-                  _buildLoginButton(),
+                  _buildAuthButton(),
                 const SizedBox(height: 20.0),
-                _buildSignUpButton(),
+                _buildToggleModeButton(),
               ],
             ),
           ),
@@ -129,56 +155,92 @@ class _LoginScreenState extends State<LoginScreen> {
     );
   }
 
-  Widget _buildTextField({
-    required TextEditingController controller,
-    required String labelText,
-    required IconData icon,
-    bool obscureText = false,
-    TextInputType keyboardType = TextInputType.text,
-  }) {
-    return TextField(
-      controller: controller,
-      obscureText: obscureText,
-      keyboardType: keyboardType,
+  Widget _buildEmailField() {
+    return TextFormField(
+      controller: _emailController,
+      keyboardType: TextInputType.emailAddress,
       style: const TextStyle(color: Colors.white),
-      decoration: InputDecoration(
-        labelText: labelText,
-        labelStyle: const TextStyle(color: Colors.white70),
-        prefixIcon: Icon(icon, color: Colors.white70),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: Colors.white54),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: Colors.white, width: 2),
-        ),
-        errorBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: Colors.redAccent, width: 2),
-        ),
-        focusedErrorBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: Colors.redAccent, width: 2),
-        ),
+      decoration: _buildInputDecoration('Email Address', Icons.email_outlined),
+      validator: (value) {
+        if (value == null || value.trim().isEmpty || !value.contains('@')) {
+          return 'Please enter a valid email address';
+        }
+        return null;
+      },
+    );
+  }
+
+  Widget _buildPasswordField() {
+    return TextFormField(
+      controller: _passwordController,
+      obscureText: true,
+      style: const TextStyle(color: Colors.white),
+      decoration: _buildInputDecoration('Password', Icons.lock_outline),
+      validator: (value) {
+        if (value == null || value.trim().length < 6) {
+          return 'Password must be at least 6 characters long';
+        }
+        return null;
+      },
+    );
+  }
+
+  Widget _buildMobileField() {
+    return TextFormField(
+      controller: _mobileController,
+      keyboardType: TextInputType.phone,
+      style: const TextStyle(color: Colors.white),
+      decoration: _buildInputDecoration('Mobile Number', Icons.phone_android),
+      validator: (value) {
+        if (value == null || value.trim().isEmpty) {
+          return 'Please enter your mobile number';
+        }
+        // Simple validation for a sequence of digits (adjust regex as needed)
+        if (!RegExp(r'^[0-9]{7,15}$').hasMatch(value.trim())) {
+          return 'Please enter a valid mobile number';
+        }
+        return null;
+      },
+    );
+  }
+
+  InputDecoration _buildInputDecoration(String label, IconData icon) {
+    return InputDecoration(
+      labelText: label,
+      labelStyle: const TextStyle(color: Colors.white70),
+      prefixIcon: Icon(icon, color: Colors.white70),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Colors.white54),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Color(0xFFB4F8C8), width: 2),
+      ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Colors.redAccent),
+      ),
+      focusedErrorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Colors.redAccent, width: 2),
       ),
     );
   }
 
-  Widget _buildLoginButton() {
+  Widget _buildAuthButton() {
     return ElevatedButton(
       style: ElevatedButton.styleFrom(
-        foregroundColor: Colors.deepPurple.shade800,
-        backgroundColor: Colors.white,
+        foregroundColor: Colors.black,
+        backgroundColor: const Color(0xFFB4F8C8),
         padding: const EdgeInsets.symmetric(vertical: 16),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(12),
         ),
-        elevation: 5,
       ),
-      onPressed: _login,
+      onPressed: _authenticate,
       child: Text(
-        'LOGIN',
+        _isLogin ? 'LOGIN' : 'SIGN UP',
         style: GoogleFonts.poppins(
           fontWeight: FontWeight.bold,
           fontSize: 16,
@@ -187,23 +249,12 @@ class _LoginScreenState extends State<LoginScreen> {
     );
   }
 
-  Widget _buildSignUpButton() {
+  Widget _buildToggleModeButton() {
     return TextButton(
-      onPressed: _goToSignUp,
-      child: RichText(
-        text: TextSpan(
-          text: "Don't have an account? ",
-          style: GoogleFonts.poppins(color: Colors.white70),
-          children: <TextSpan>[
-            TextSpan(
-              text: 'Sign Up',
-              style: GoogleFonts.poppins(
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-              ),
-            ),
-          ],
-        ),
+      onPressed: _toggleFormType,
+      child: Text(
+        _isLogin ? 'Don\'t have an account? Sign Up' : 'Already have an account? Login',
+        style: const TextStyle(color: Colors.white70),
       ),
     );
   }
